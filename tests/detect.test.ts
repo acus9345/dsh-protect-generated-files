@@ -85,3 +85,11 @@ test('PowerShell in-place writes are seen', () => {
   assert.deepEqual(shellEditTargets('Add-Content -Path go.sum -Value x'), ['go.sum'])
   assert.deepEqual(shellEditTargets('npm test > $null'), [])
 })
+
+test('shellEditTargets handles quoted targets and combined tee flags', () => {
+  assert.deepEqual(shellEditTargets('sed -i \'s/a/b/\' "yarn.lock"'), ['yarn.lock'])
+  assert.deepEqual(shellEditTargets("sed -i -e 's/a/b/'"), [])
+  assert.deepEqual(shellEditTargets('echo x > "dist/my bundle.js"'), ['dist/my bundle.js'])
+  assert.deepEqual(shellEditTargets("echo x >> 'pnpm-lock.yaml'"), ['pnpm-lock.yaml'])
+  assert.deepEqual(shellEditTargets('npm test 2>&1 | tee -ai "go.sum"'), ['go.sum'])
+})

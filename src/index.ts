@@ -71,24 +71,31 @@ export function denialText(path: string, info: GeneratedInfo, retryAllowed: bool
     + (retryAllowed ? ' If a direct edit really is the right call here, repeat the identical call once to confirm.' : '')
 }
 
+const stripQuotes = (s: string): string => s.replace(/^(['"])(.*)\1$/, '$2')
+
 /** Targets of in-place shell edits: `sed -i … file`, `perl -pi … file`, `> file`, `tee file`. */
 export function shellEditTargets(command: string): string[] {
   const out: string[] = []
   for (const m of command.matchAll(/(?:^|[;&|]\s*)(?:sed\s+(?:-[a-zA-Z]*i\S*|--in-place\S*)|perl\s+-[a-zA-Z]*p[a-zA-Z]*i\S*|perl\s+-[a-zA-Z]*i[a-zA-Z]*p\S*)\s+([^;&|\n]+)/g)) {
     const words = m[1]!.match(/'[^']*'|"[^"]*"|\S+/g) ?? []
-    // The last non-flag word(s) after the script are files; take words that look like paths.
-    for (const w of words.slice(1)) if (!w.startsWith('-') && !/^['"]/.test(w)) out.push(w)
+    // The last non-flag word(s) after the script are files; take unquoted paths, plus a quoted final target not after -e/-f.
+    for (let i = 1; i < words.length; i += 1) {
+      const w = words[i]!
+      if (w.startsWith('-')) continue
+      if (!/^['"]/.test(w)) out.push(w)
+      else if (i === words.length - 1 && !/^-[ef]$/.test(words[i - 1] ?? '')) out.push(stripQuotes(w))
+    }
   }
-  for (const m of command.matchAll(/(?:^|[^>&\d])>{1,2}\s*([^\s;&|<>]+)/g)) out.push(m[1]!)
-  for (const m of command.matchAll(/\btee\s+(?:-a\s+)?([^\s;&|]+)/g)) out.push(m[1]!)
+  for (const m of command.matchAll(/(?:^|[^>&\d])>{1,2}\s*('[^']*'|"[^"]*"|[^\s;&|<>]+)/g)) out.push(stripQuotes(m[1]!))
+  for (const m of command.matchAll(/\btee(?:\s+(?:-[a-zA-Z]+|--append|--ignore-interrupts))*\s+('[^']*'|"[^"]*"|[^\s;&|]+)/g)) out.push(stripQuotes(m[1]!))
   // PowerShell: Set-Content / Add-Content / Out-File / Tee-Object, with -Path/-FilePath or a first positional path.
   for (const m of command.matchAll(/(?:^|[;&|]\s*|\|\s*)(?:set-content|add-content|out-file|tee-object|sc|ac)\b([^;&|\n]*)/gi)) {
     const words = m[1]!.match(/'[^']*'|"[^"]*"|\S+/g) ?? []
     const named = words.findIndex(w => /^-(?:path|filepath|literalpath)$/i.test(w))
     const target = named !== -1 ? words[named + 1] : words.find(w => !w.startsWith('-'))
-    if (target !== undefined) out.push(target.replace(/^['"]|['"]$/g, ''))
+    if (target !== undefined) out.push(stripQuotes(target))
   }
-  return out.filter(p => p !== '/dev/null' && !/^\$null$/i.test(p) && !p.startsWith('&')).map(p => p.replaceAll('\\', '/'))
+  return out.filter(p => p !== '' && p !== '/dev/null' && !/^\$null$/i.test(p) && !p.startsWith('&')).map(p => p.replaceAll('\\', '/'))
 }
 
 export function apply(ctx: Context, config: Config): void {
