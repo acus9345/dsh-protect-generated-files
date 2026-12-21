@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       # dsh plugin add installs through pnpm; the install test needs it on PATH.
       - run: npm install -g pnpm@10
