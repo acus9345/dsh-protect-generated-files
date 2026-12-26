@@ -12,13 +12,14 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { generatedInfo, type GeneratedInfo } from './detect.ts'
 import { canonicalJson, fileMutation, readExisting, resolvePath, workspaceOf } from './shared/files.ts'
 import { resolveConfig } from './shared/live.ts'
+import { commandDir, simpleCommands, type ShellDialect, type SimpleCommand } from './shared/shell.ts'
 
 export { generatedInfo, hintFor, DEFAULT_GENERATED_GLOBS } from './detect.ts'
 export type { GeneratedInfo, GeneratedOptions } from './detect.ts'
@@ -71,31 +72,83 @@ export function denialText(path: string, info: GeneratedInfo, retryAllowed: bool
     + (retryAllowed ? ' If a direct edit really is the right call here, repeat the identical call once to confirm.' : '')
 }
 
-const stripQuotes = (s: string): string => s.replace(/^(['"])(.*)\1$/, '$2')
+const POWERSHELL_WRITERS = new Set(['set-content', 'sc', 'add-content', 'ac', 'out-file', 'tee-object', 'tee'])
+/** Parameters of those cmdlets that take a value which is not the file. */
+const POWERSHELL_VALUES = /^-(?:encoding|value|width|stream|filter|include|exclude|credential|inputobject|variable|delimiter)$/i
 
-/** Targets of in-place shell edits: `sed -i … file`, `perl -pi … file`, `> file`, `tee file`. */
-export function shellEditTargets(command: string): string[] {
-  const out: string[] = []
-  for (const m of command.matchAll(/(?:^|[;&|]\s*)(?:sed\s+(?:-[a-zA-Z]*i\S*|--in-place\S*)|perl\s+-[a-zA-Z]*p[a-zA-Z]*i\S*|perl\s+-[a-zA-Z]*i[a-zA-Z]*p\S*)\s+([^;&|\n]+)/g)) {
-    const words = m[1]!.match(/'[^']*'|"[^"]*"|\S+/g) ?? []
-    // The last non-flag word(s) after the script are files; take unquoted paths, plus a quoted final target not after -e/-f.
-    for (let i = 1; i < words.length; i += 1) {
-      const w = words[i]!
-      if (w.startsWith('-')) continue
-      if (!/^['"]/.test(w)) out.push(w)
-      else if (i === words.length - 1 && !/^-[ef]$/.test(words[i - 1] ?? '')) out.push(stripQuotes(w))
+/** Files a simple command edits in place or writes, as written. */
+function editedFiles({ argv, redirects }: SimpleCommand): string[] {
+  // `2> err.log` only holds messages; every other stream is the file's new content.
+  const out = redirects.filter(r => /^(?:>>?|>\||&>)$/.test(r.op) && (r.fd === undefined || r.fd === '1' || r.fd === '*')).map(r => r.target)
+  const name = (argv[0] ?? '').split(/[/\\]/).at(-1)!.toLowerCase().replace(/\.exe$/, '')
+  const args = argv.slice(1)
+  if (name === 'sed' || name === 'gsed') {
+    if (!args.some(a => /^-[nErsuz]*[iI]/.test(a) || a.startsWith('--in-place'))) return out
+    const files: string[] = []
+    let script = false
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!
+      if (/^(?:-[nErsuz]*[ef]|--expression|--file)$/.test(a)) {
+        script = true
+        i += 1
+      } else if (/^(?:-[nErsuz]*[ef].|--expression=|--file=)/.test(a)) script = true
+      else if (a !== '' && !a.startsWith('-')) files.push(a)
+    }
+    // Without -e or -f the first operand is the script.
+    out.push(...(script ? files : files.slice(1)))
+  } else if (name === 'perl') {
+    const files: string[] = []
+    let script = false
+    let inPlace = false
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!
+      const flags = /^-(?![mMI])([0-9a-zA-Z]+)/.exec(a)?.[1]
+      if (flags === undefined) {
+        if (!a.startsWith('-')) files.push(a)
+        continue
+      }
+      // `-i.bak` takes the rest of the word, `-e` takes the next one.
+      const at = flags.search(/[ie]/i)
+      if (at !== -1 && flags[at] === 'i') inPlace = true
+      else if (at !== -1 && flags[at]!.toLowerCase() === 'e') {
+        script = true
+        i += 1
+      }
+    }
+    if (inPlace) out.push(...(script ? files : files.slice(1)))
+  } else if (name === 'tee' && !args.some(a => /^-(?:filepath|literalpath|variable|inputobject)\b/i.test(a))) {
+    out.push(...args.filter(a => !a.startsWith('-')))
+  } else if (POWERSHELL_WRITERS.has(name)) {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!
+      const named = /^-(?:path|filepath|literalpath)(?::(.+))?$/i.exec(a)
+      if (named !== null) return [...out, named[1] ?? args[i + 1] ?? '']
+    }
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i]!
+      if (POWERSHELL_VALUES.test(a)) i += 1
+      else if (!a.startsWith('-')) return [...out, a]
     }
   }
-  for (const m of command.matchAll(/(?:^|[^>&\d])>{1,2}\s*('[^']*'|"[^"]*"|[^\s;&|<>]+)/g)) out.push(stripQuotes(m[1]!))
-  for (const m of command.matchAll(/\btee(?:\s+(?:-[a-zA-Z]+|--append|--ignore-interrupts))*\s+('[^']*'|"[^"]*"|[^\s;&|]+)/g)) out.push(stripQuotes(m[1]!))
-  // PowerShell: Set-Content / Add-Content / Out-File / Tee-Object, with -Path/-FilePath or a first positional path.
-  for (const m of command.matchAll(/(?:^|[;&|]\s*|\|\s*)(?:set-content|add-content|out-file|tee-object|sc|ac)\b([^;&|\n]*)/gi)) {
-    const words = m[1]!.match(/'[^']*'|"[^"]*"|\S+/g) ?? []
-    const named = words.findIndex(w => /^-(?:path|filepath|literalpath)$/i.test(w))
-    const target = named !== -1 ? words[named + 1] : words.find(w => !w.startsWith('-'))
-    if (target !== undefined) out.push(stripQuotes(target))
-  }
-  return out.filter(p => p !== '' && p !== '/dev/null' && !/^\$null$/i.test(p) && !p.startsWith('&')).map(p => p.replaceAll('\\', '/'))
+  return out
+}
+
+/** Each file a command line edits or writes, with the `cd`s that apply to it. */
+function shellEdits(command: string, dialect: ShellDialect): Array<{ path: string; cd: string[] }> {
+  return simpleCommands(command, dialect).flatMap(simple => editedFiles(simple)
+    .filter(p => p !== '' && p !== '/dev/null' && !/^\$null$/i.test(p))
+    .map(p => ({ path: p.replaceAll('\\', '/'), cd: simple.cd })))
+}
+
+/**
+ * Targets of in-place shell edits: `sed -i … file`, `perl -pi … file`, `> file`, `tee file`,
+ * and PowerShell's `Set-Content`, `Add-Content`, `Out-File` and `Tee-Object`.
+ * @param command - raw shell text.
+ * @param dialect - shell the command is written for.
+ * @returns the paths as written, with `/` separators.
+ */
+export function shellEditTargets(command: string, dialect: ShellDialect = 'posix'): string[] {
+  return shellEdits(command, dialect).map(e => e.path)
 }
 
 export function apply(ctx: Context, config: Config): void {
@@ -115,7 +168,7 @@ export function apply(ctx: Context, config: Config): void {
 
   const check = async (cfg: Config, path: string, workspace: string): Promise<{ relative: string; info: GeneratedInfo } | undefined> => {
     const { absolute, relative } = resolvePath(path, workspace)
-    if (relative.startsWith('../') && !relative.includes('node_modules/')) return undefined
+    if ((relative.startsWith('../') || isAbsolute(relative)) && !relative.includes('node_modules/')) return undefined
     const content = await readExisting(absolute, cfg.maxFileBytes)
     const info = generatedInfo(relative, content, optionsFor(cfg, workspace))
     return info === undefined ? undefined : { relative, info }
@@ -127,10 +180,12 @@ export function apply(ctx: Context, config: Config): void {
     let hit: { relative: string; info: GeneratedInfo } | undefined
     if (cfg.shellTools.includes(exec.name)) {
       if (!cfg.guardShell) return next()
-      const command = (exec.arguments as { command?: unknown } | null)?.command
-      if (typeof command !== 'string') return next()
-      for (const target of shellEditTargets(command)) {
-        hit = await check(cfg, target, workspace)
+      const args = exec.arguments as { command?: unknown; workdir?: unknown } | null
+      if (typeof args?.command !== 'string') return next()
+      const base = typeof args.workdir === 'string' ? resolve(workspace, args.workdir) : workspace
+      for (const { path, cd } of shellEdits(args.command, exec.name === 'pwsh' ? 'powershell' : 'posix')) {
+        // A folder that depends on a variable is unknown; the file name can still give a lockfile away.
+        hit = await check(cfg, commandDir(base, [...cd, path]) ?? resolve(base, path), workspace)
         if (hit !== undefined) break
       }
     } else {
